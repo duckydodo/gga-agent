@@ -1,0 +1,14 @@
+# Raw competition data, browser caches & outputs
+data/*
+!data/.gitkeep
+*.parquet
+*.mp4
+*.png
+*.jpg
+*.webp
+__pycache__/
+.pytest_cache/
+.venv/
+tmp/
+.env
+*.zip
