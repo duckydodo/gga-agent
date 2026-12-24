@@ -73,6 +73,26 @@ def test_canvas_cropper_letterbox_and_full_bleed() -> None:
     assert cropper.is_cropped is False
 
 
+def test_canvas_cropper_maybe_revalidate_expands_never_shrinks() -> None:
+    cropper = CanvasCropper(tol=12)
+    # Title screen: small 400x300 box centered in 1600x900 black canvas
+    title = np.zeros((900, 1600, 3), dtype=np.uint8)
+    title[300:600, 600:1000] = (200, 100, 50)
+    assert cropper.detect_crop(title) == (600, 300, 400, 300)
+    assert cropper.is_cropped is True
+
+    # Gameplay fills the entire viewport (non-uniform edges)
+    rng = np.random.default_rng(7)
+    gameplay = rng.integers(0, 256, size=(900, 1600, 3), dtype=np.uint8)
+    # Below MAD threshold and force=False -> keeps cached crop
+    assert cropper.maybe_revalidate(gameplay, force=False, mad=0.01) == (600, 300, 400, 300)
+    # Above MAD threshold -> expands to full viewport immediately
+    assert cropper.maybe_revalidate(gameplay, force=False, mad=0.25) == (0, 0, 1600, 900)
+    assert cropper.is_cropped is False
+    # Calling again on the smaller title screen must NOT shrink back
+    assert cropper.maybe_revalidate(title, force=True, mad=0.5) == (0, 0, 1600, 900)
+
+
 def test_frame_telemetry_static_restart_and_attribution() -> None:
     tel = FrameTelemetry()
     start_img = np.zeros((120, 160, 3), dtype=np.uint8)

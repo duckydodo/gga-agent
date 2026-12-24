@@ -101,6 +101,41 @@ class CanvasCropper:
         self.is_cropped = (x0 > 0 or y0 > 0 or wc < w or hc < h)
         return self.crop_box
 
+    def maybe_revalidate(
+        self,
+        img_bgr: np.ndarray,
+        force: bool = False,
+        mad: float = 0.0,
+        mad_thresh: float = 0.12,
+    ) -> tuple[int, int, int, int]:
+        """Re-check the outer perimeter on major scene jumps (or when forced).
+
+        Monotonic safety: only EXPANDS or disables the crop if gameplay fills more
+        of the viewport than the cached title-screen crop; never shrinks mid-game.
+        """
+        h, w = img_bgr.shape[:2]
+        if self.crop_box is None or self.raw_size != (w, h):
+            return self.detect_crop(img_bgr)
+        if not self.is_cropped:
+            return self.crop_box
+        if not force and mad < mad_thresh:
+            return self.crop_box
+
+        old_x0, old_y0, old_wc, old_hc = self.crop_box
+        new_x0, new_y0, new_wc, new_hc = self.detect_crop(img_bgr)
+
+        # Union of old and new boxes so we never shrink mid-game
+        ux0 = min(old_x0, new_x0)
+        uy0 = min(old_y0, new_y0)
+        ux1 = max(old_x0 + old_wc, new_x0 + new_wc)
+        uy1 = max(old_y0 + old_hc, new_y0 + new_hc)
+        uw = ux1 - ux0
+        uh = uy1 - uy0
+        self.crop_box = (ux0, uy0, uw, uh)
+        self.raw_size = (w, h)
+        self.is_cropped = (ux0 > 0 or uy0 > 0 or uw < w or uh < h)
+        return self.crop_box
+
     def prepare_view(
         self,
         img_bgr: np.ndarray,
