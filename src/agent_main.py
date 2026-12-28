@@ -54,6 +54,9 @@ class Agent:
         self._skips: int = 0
         self._actor_ms: list[float] = []
         self._actor_in_flight: bool = False
+        self._last_action_sig: str | None = None
+        self._repeat_static_count: int = 0
+        self._escape_idx: int = 0
 
     def _actor_p95_ms(self) -> float:
         if not self._actor_ms:
@@ -91,6 +94,9 @@ class Agent:
         self._skips = 0
         self._actor_ms.clear()
         self._actor_in_flight = False
+        self._last_action_sig = None
+        self._repeat_static_count = 0
+        self._escape_idx = 0
         self._playbook = None
         self._cropper.reset()
         self._telemetry.reset()
@@ -98,6 +104,47 @@ class Agent:
         self._coach.reset()
         self._controllers.reset()
         self._apc.reset()
+
+    def _action_signature(self, action: Action) -> str:
+        params = action.params if isinstance(action.params, dict) else {}
+        return f"{action.tool}:{sorted(params.items())}"
+
+    def _stuck_escape_action(self, obs: Observation) -> Action:
+        """Deterministic exploratory action to break static repeat loops."""
+        info = obs.info if isinstance(obs.info, dict) else {}
+        raw_w = int(info.get("width", 1600))
+        raw_h = int(info.get("height", 1000))
+        mode = self._escape_idx % 5
+        self._escape_idx += 1
+        if mode == 0:
+            return Action(tool="press_key", params={"key": "ArrowRight", "hold_ms": 150})
+        if mode == 1:
+            return Action(tool="click", params={"x": int(raw_w * 0.35), "y": int(raw_h * 0.65)})
+        if mode == 2:
+            return Action(tool="press_key", params={"key": "Enter", "hold_ms": 100})
+        if mode == 3:
+            return Action(tool="press_key", params={"key": "ArrowDown", "hold_ms": 150})
+        return Action(tool="click", params={"x": int(raw_w * 0.65), "y": int(raw_h * 0.35)})
+
+    def _track_and_maybe_escape(self, action: Action, obs: Observation, tools: list[ToolSpec]) -> Action:
+        if action.tool == "skip":
+            return action
+        sig = self._action_signature(action)
+        if sig == self._last_action_sig and self._telemetry.is_static:
+            self._repeat_static_count += 1
+        elif sig != self._last_action_sig:
+            self._last_action_sig = sig
+            self._repeat_static_count = 1 if self._telemetry.is_static else 0
+        else:
+            self._repeat_static_count = 0
+
+        if self._repeat_static_count >= 4:
+            logger.info("Stuck-loop breaker triggered for %s (streak=%d)", sig, self._repeat_static_count)
+            self._repeat_static_count = 0
+            escape = self._stuck_escape_action(obs)
+            self._last_action_sig = self._action_signature(escape)
+            return sanitize_action(escape, obs, tools)
+        return action
 
     def _poll_and_maybe_dispatch_coach(self, obs: Observation, img) -> None:
         res = self._coach.poll(float(obs.elapsed_s))
@@ -146,6 +193,10 @@ class Agent:
                     mad=self._telemetry.last_mad,
                 )
 
+        # Close out the previous Actor turn's action-outcome ring buffer with observed frame MAD
+        if self._ticks > 1:
+            self._actor.record_last_outcome(self._telemetry.last_mad)
+
         rel = clear_dangling_holds(obs)
         if rel is not None:
             self._telemetry.record_dispatch(float(obs.elapsed_s), rel)
@@ -164,6 +215,7 @@ class Agent:
             self._poll_and_maybe_dispatch_coach(obs, img)
             ctrl_action = self._controllers.step(obs, tools, img, self._cropper, self._telemetry)
             if ctrl_action is not None:
+                ctrl_action = self._track_and_maybe_escape(ctrl_action, obs, tools)
                 self._telemetry.record_dispatch(float(obs.elapsed_s), ctrl_action)
                 return sanitize_action(ctrl_action, obs, tools)
 
@@ -174,6 +226,7 @@ class Agent:
         finally:
             self._actor_in_flight = False
             self._actor_ms.append((time.perf_counter() - t0) * 1000.0)
+        action = self._track_and_maybe_escape(action, obs, tools)
         self._telemetry.record_dispatch(float(obs.elapsed_s), action)
         return sanitize_action(action, obs, tools)
 

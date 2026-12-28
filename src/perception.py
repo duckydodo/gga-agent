@@ -10,15 +10,19 @@ import numpy as np
 from gga.protocol import Action, Observation
 
 
-def decode_jpeg(data: bytes) -> np.ndarray | None:
-    """Fast JPEG decode to BGR uint8 ndarray. Returns None on empty/corrupt input."""
-    if not data:
+def decode_jpeg(data: bytes | bytearray | memoryview | Any) -> np.ndarray | None:
+    """Fast JPEG decode to BGR uint8 ndarray. Returns None on empty/corrupt/unsupported input."""
+    if not isinstance(data, (bytes, bytearray, memoryview)):
         return None
-    buf = np.frombuffer(data, dtype=np.uint8)
-    if buf.size == 0:
+    if len(data) == 0:
         return None
-    img = cv2.imdecode(buf, cv2.IMREAD_COLOR)
-    return img
+    try:
+        buf = np.frombuffer(data, dtype=np.uint8)
+        if buf.size == 0:
+            return None
+        return cv2.imdecode(buf, cv2.IMREAD_COLOR)
+    except (TypeError, ValueError, cv2.error):
+        return None
 
 
 def _thumb_gray(img_bgr: np.ndarray, size: tuple[int, int] = (32, 18)) -> np.ndarray:

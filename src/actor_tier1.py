@@ -5,6 +5,7 @@ import base64
 import json
 import logging
 import os
+import time
 import urllib.error
 import urllib.request
 from collections import deque
@@ -134,6 +135,7 @@ class FastActor:
         self._schema_text: str | None = None
         self._brief_text: str | None = None
         self._recent: deque[str] = deque(maxlen=max(1, int(history_len)))
+        self._outcomes: deque[list[Any]] = deque(maxlen=max(1, int(history_len)))
         self._last_good_action: Action | None = None
         self.last_prefix: str = ""
         self.calls: int = 0
@@ -144,10 +146,16 @@ class FastActor:
         self._schema_text = None
         self._brief_text = None
         self._recent.clear()
+        self._outcomes.clear()
         self._last_good_action = None
         self.last_prefix = ""
         self.calls = 0
         self.fallbacks = 0
+
+    def record_last_outcome(self, mad_delta: float) -> None:
+        """Attach the observed frame MAD delta to the most recent recorded action."""
+        if self._outcomes and self._outcomes[-1][2] is None:
+            self._outcomes[-1][2] = float(mad_delta)
 
     def _ensure_prefix(self, obs: Observation, tools: list[ToolSpec]) -> str:
         if self._schema_text is None:
@@ -181,6 +189,12 @@ class FastActor:
         tail_lines = []
         if self._recent:
             tail_lines.append("RECENT_ACTIONS:\n" + "\n".join(self._recent))
+        if self._outcomes:
+            parts = []
+            for tool_n, sp, md in self._outcomes:
+                md_s = "?" if md is None else f"{md:.4f}"
+                parts.append(f"{tool_n}({sp})->mad={md_s}")
+            tail_lines.append("LAST_OUTCOMES: " + "; ".join(parts))
         tail_lines.append("TELEMETRY:\n" + telemetry.format_telemetry_note())
         tail_text = "\n\n".join(tail_lines)
 
@@ -216,33 +230,49 @@ class FastActor:
             headers={"Content-Type": "application/json", "Accept": "text/event-stream"},
             method="POST",
         )
-        accum = '{"tool":' if self.use_prefill else ""
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-        with opener.open(req, timeout=self.timeout_s) as resp:
-            for raw_line in resp:
-                line = raw_line.decode("utf-8", errors="ignore").strip()
-                if not line or not line.startswith("data:"):
+        deadline = time.monotonic() + self.timeout_s
+        last_exc: Exception | None = None
+        for attempt in range(2):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            accum = '{"tool":' if self.use_prefill else ""
+            try:
+                with opener.open(req, timeout=remaining) as resp:
+                    for raw_line in resp:
+                        line = raw_line.decode("utf-8", errors="ignore").strip()
+                        if not line or not line.startswith("data:"):
+                            continue
+                        chunk_str = line[5:].strip()
+                        if chunk_str == "[DONE]":
+                            break
+                        try:
+                            chunk = json.loads(chunk_str)
+                        except json.JSONDecodeError:
+                            continue
+                        choices = chunk.get("choices") or []
+                        if not choices:
+                            continue
+                        delta = choices[0].get("delta") or {}
+                        content = delta.get("content")
+                        if not content:
+                            continue
+                        accum += content
+                        if "}" in content:
+                            parsed = _extract_first_json_object(accum)
+                            if parsed is not None:
+                                return parsed
+                return _extract_first_json_object(accum)
+            except (ConnectionResetError, urllib.error.URLError) as exc:
+                last_exc = exc
+                if attempt == 0 and (deadline - time.monotonic()) > 0.30:
+                    time.sleep(0.25)
                     continue
-                chunk_str = line[5:].strip()
-                if chunk_str == "[DONE]":
-                    break
-                try:
-                    chunk = json.loads(chunk_str)
-                except json.JSONDecodeError:
-                    continue
-                choices = chunk.get("choices") or []
-                if not choices:
-                    continue
-                delta = choices[0].get("delta") or {}
-                content = delta.get("content")
-                if not content:
-                    continue
-                accum += content
-                if "}" in content:
-                    parsed = _extract_first_json_object(accum)
-                    if parsed is not None:
-                        return parsed
-        return _extract_first_json_object(accum)
+                raise
+        if last_exc is not None:
+            raise last_exc
+        raise TimeoutError("FastActor timeout exceeded")
 
     def _fallback_action(self, obs: Observation, tools: list[ToolSpec]) -> Action:
         self.fallbacks += 1
@@ -281,5 +311,7 @@ class FastActor:
         action = sanitize_action(Action(tool=tool, params=remapped), obs, tools)
         if action.tool != "skip":
             self._last_good_action = action
-        self._recent.append(f"t={obs.elapsed_s:.1f} {action.tool}({json.dumps(action.params, separators=(',', ':'))[:80]})")
+        short_params = json.dumps(action.params, separators=(",", ":"))[:80]
+        self._recent.append(f"t={obs.elapsed_s:.1f} {action.tool}({short_params})")
+        self._outcomes.append([action.tool, short_params, None])
         return action

@@ -125,6 +125,8 @@ class AsyncCoach:
         return base64.b64encode(buf.tobytes()).decode("ascii")
 
     def _post_chat(self, payload: dict[str, Any]) -> str:
+        import time
+
         data = json.dumps(payload).encode("utf-8")
         req = urllib.request.Request(
             self.url,
@@ -133,8 +135,26 @@ class AsyncCoach:
             method="POST",
         )
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-        with opener.open(req, timeout=self.timeout_s) as resp:
-            raw = resp.read().decode("utf-8", errors="replace")
+        deadline = time.monotonic() + self.timeout_s
+        last_exc: Exception | None = None
+        for attempt in range(2):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            try:
+                with opener.open(req, timeout=remaining) as resp:
+                    raw = resp.read().decode("utf-8", errors="replace")
+                break
+            except (ConnectionResetError, urllib.error.URLError) as exc:
+                last_exc = exc
+                if attempt == 0 and (deadline - time.monotonic()) > 0.30:
+                    time.sleep(0.25)
+                    continue
+                raise
+        else:
+            if last_exc is not None:
+                raise last_exc
+            raise TimeoutError("AsyncCoach timeout exceeded")
         obj = json.loads(raw)
         choices = obj.get("choices") or []
         if not choices:
