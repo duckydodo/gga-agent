@@ -21,6 +21,45 @@ from src.protocol_guard import sanitize_action
 
 logger = logging.getLogger(__name__)
 
+CONTROLLER_STATE_SCHEMA = """CONTROLLER_STATE_SCHEMA:
+state dict passed to `def act(state: dict) -> dict | None`:
+- bgr: np.ndarray (H, W, 3) uint8 BGR cropped playfield (alias: img)
+- prev_bgr: np.ndarray | None, previous cropped BGR frame
+- elapsed_s: float, game seconds since episode start
+- w, h: int, cropped playfield width and height
+- width, height: int, raw viewport width and height
+- crop_box: tuple[int, int, int, int] | None (x0, y0, wc, hc)
+- blobs: list[dict], moving blobs [{cx, cy, area, vx, vy}] in cropped px
+- flow_dx, flow_dy: float, sparse PLK mean velocity
+- mad: float, mean absolute diff [0, 1] vs previous frame
+- is_static: bool, True when mad < 0.004
+- last_action: dict, previous reply outcome from harness
+- held: dict, currently held keys/buttons/pointer
+- mem: dict, persistent per-controller scratchpad across ticks
+Return: {"tool": "<allowed_tool>", "params": {...}, "normalized": True|False} or None."""
+
+CONTROLLER_FEW_SHOT = """EXAMPLES:
+# 1) Moving-target clicker using blobs
+def act(state):
+    blobs = state["blobs"]
+    if not blobs: return None
+    b = max(blobs, key=lambda x: x["area"])
+    xn = int(999 * b["cx"] / max(1, state["w"] - 1))
+    yn = int(999 * b["cy"] / max(1, state["h"] - 1))
+    return {"tool": "click", "params": {"x": xn, "y": yn}, "normalized": True}
+
+# 2) Paddle/dodge keyboard controller using bgr + mem
+def act(state):
+    bgr = state["bgr"]
+    h, w = bgr.shape[:2]
+    ball_ys, ball_xs = np.where(np.min(bgr[:int(h*0.75)], axis=2) > 200)
+    if ball_xs.size == 0: return None
+    bx = float(np.mean(ball_xs))
+    last = state["mem"].get("px", w * 0.5)
+    key = "ArrowRight" if bx > last else "ArrowLeft"
+    state["mem"]["px"] = bx
+    return {"tool": "press_key", "params": {"key": key, "hold_ms": 100}}"""
+
 BANNED_MODULES = frozenset(
     {
         "os",
@@ -128,6 +167,8 @@ class CompiledController:
     timeout_count: int = 0
     static_streak: int = 0
     restart_times: deque[float] = field(default_factory=lambda: deque(maxlen=8))
+    mem: dict[str, Any] = field(default_factory=dict)
+    prev_bgr: np.ndarray | None = None
 
 
 def compile_controller(code: str, name: str = "ctrl", ttl_s: float = 60.0) -> CompiledController:
@@ -172,6 +213,7 @@ class ControllerManager:
         self.previous: CompiledController | None = None
         self.last_error: str | None = None
         self.last_rollback_reason: str | None = None
+        self.last_repair_context: dict[str, Any] | None = None
         self.rollback_count: int = 0
 
     def reset(self) -> None:
@@ -179,6 +221,7 @@ class ControllerManager:
         self.previous = None
         self.last_error = None
         self.last_rollback_reason = None
+        self.last_repair_context = None
         self.rollback_count = 0
 
     def install(self, code: str, name: str = "ctrl", ttl_s: float | None = None) -> CompiledController:
@@ -190,11 +233,18 @@ class ControllerManager:
         self.last_error = None
         return ctrl
 
-    def _rollback(self, reason: str, error: str | None = None) -> None:
+    def _rollback(self, reason: str, error: str | None = None, state_keys: list[str] | None = None) -> None:
         self.rollback_count += 1
         self.last_rollback_reason = reason
         if error is not None:
             self.last_error = error
+        excerpt = self.active.code[:600] if self.active is not None else ""
+        self.last_repair_context = {
+            "reason": reason,
+            "failed_code_excerpt": excerpt,
+            "traceback": error or "",
+            "state_keys": list(state_keys or []),
+        }
         logger.warning("ControllerManager rollback (%s): %s", reason, error or "")
         if self.previous is not None:
             self.active = self.previous
@@ -266,35 +316,81 @@ class ControllerManager:
         info = obs.info if isinstance(obs.info, dict) else {}
         raw_w = int(info.get("width", 1600))
         raw_h = int(info.get("height", 1000))
+
+        # Crop playfield for bgr / w / h
+        cropped: np.ndarray | None = None
+        if img_bgr is not None:
+            if cropper.crop_box is not None and cropper.raw_size == (raw_w, raw_h):
+                x0, y0, wc, hc = cropper.crop_box
+                cropped = img_bgr[y0 : y0 + hc, x0 : x0 + wc]
+            else:
+                cropped = img_bgr
+        cw = int(cropped.shape[1]) if cropped is not None else raw_w
+        ch = int(cropped.shape[0]) if cropped is not None else raw_h
+
+        blobs: list[dict[str, float]] = []
+        flow_dx = 0.0
+        flow_dy = 0.0
+        if cropped is not None and ctrl.prev_bgr is not None and ctrl.prev_bgr.shape[:2] == cropped.shape[:2]:
+            blobs = MotionExtractor.detect_moving_blobs(ctrl.prev_bgr, cropped)
+            prev_g = cv2.cvtColor(ctrl.prev_bgr, cv2.COLOR_BGR2GRAY)
+            curr_g = cv2.cvtColor(cropped, cv2.COLOR_BGR2GRAY)
+            flow_dx, flow_dy, _cnt = MotionExtractor.track_sparse_plk(prev_g, curr_g, max_corners=32)
+
         state: dict[str, Any] = {
-            "img": img_bgr,
+            "bgr": cropped,
+            "img": cropped if cropped is not None else img_bgr,
+            "prev_bgr": ctrl.prev_bgr,
             "elapsed_s": float(obs.elapsed_s),
+            "w": cw,
+            "h": ch,
             "width": raw_w,
             "height": raw_h,
             "crop_box": cropper.crop_box,
+            "blobs": blobs,
+            "flow_dx": float(flow_dx),
+            "flow_dy": float(flow_dy),
             "mad": float(telemetry.last_mad),
             "is_static": bool(telemetry.is_static),
+            "last_action": dict(obs.last_action) if isinstance(obs.last_action, dict) else {},
             "held": dict(obs.held) if isinstance(obs.held, dict) else {},
+            "mem": ctrl.mem,
         }
+        state_keys = sorted(state.keys())
 
         ok, result, err = self._run_with_timeout(ctrl.fn, state)
+        if cropped is not None:
+            ctrl.prev_bgr = cropped
         if not ok:
             if err and err.startswith("timeout>"):
                 ctrl.timeout_count += 1
                 self.last_error = err
                 if ctrl.timeout_count >= self.max_timeouts:
-                    self._rollback("timeout", err)
+                    self._rollback("timeout", err, state_keys=state_keys)
                 return None
-            self._rollback("exception", err)
+            self._rollback("exception", err, state_keys=state_keys)
             return None
 
         if result is None:
             return None
         if not isinstance(result, dict) or not isinstance(result.get("tool"), str):
-            self._rollback("bad_return", f"expected dict with 'tool', got {type(result).__name__}")
+            self._rollback(
+                "bad_return",
+                f"expected dict with 'tool', got {type(result).__name__}",
+                state_keys=state_keys,
+            )
             return None
 
         tool = result["tool"]
+        allowed = {t.name for t in tools if hasattr(t, "name")}
+        if allowed and tool not in allowed:
+            self._rollback(
+                "disallowed_tool",
+                f"tool {tool!r} not in allowed tools {sorted(allowed)}",
+                state_keys=state_keys,
+            )
+            return None
+
         params = dict(result.get("params")) if isinstance(result.get("params"), dict) else {}
         if result.get("normalized"):
             if "x" in params and "y" in params:

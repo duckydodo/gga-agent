@@ -186,7 +186,10 @@ class FastActor:
     ) -> dict[str, Any]:
         """Construct OpenAI-compatible streaming payload with strict prefix caching."""
         prefix = self._ensure_prefix(obs, tools)
+        allowed_names = ", ".join(sorted(t.name for t in tools if hasattr(t, "name")))
         tail_lines = []
+        if allowed_names:
+            tail_lines.append(f"ALLOWED_TOOLS: {allowed_names}")
         if self._recent:
             tail_lines.append("RECENT_ACTIONS:\n" + "\n".join(self._recent))
         if self._outcomes:

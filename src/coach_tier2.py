@@ -17,6 +17,7 @@ import numpy as np
 
 from gga.protocol import Observation
 
+from src.controller_sandbox import CONTROLLER_FEW_SHOT, CONTROLLER_STATE_SCHEMA
 from src.perception import CanvasCropper, FrameTelemetry
 
 logger = logging.getLogger(__name__)
@@ -30,7 +31,8 @@ COACH_SYSTEM_PROMPT = (
     "1) A single fenced ```python ... ``` code block defining `def act(state: dict) -> dict | None:` "
     "using only `np`, `cv2`, `math`, `detect_moving_blobs`, `track_sparse_plk` (no imports of os/sys/open). "
     "Return `{\"tool\": ..., \"params\": {...}, \"normalized\": True}` or `None`.\n"
-    "2) A concise <=2-line `PLAYBOOK: <strategy>` note."
+    "2) A concise <=2-line `PLAYBOOK: <strategy>` note.\n\n"
+    f"{CONTROLLER_STATE_SCHEMA}\n\n{CONTROLLER_FEW_SHOT}"
 )
 
 
@@ -171,6 +173,8 @@ class AsyncCoach:
         min_thinking_tokens: int,
         reason: str,
         last_error: str | None = None,
+        allowed_tools: list[str] | None = None,
+        repair_context: dict[str, Any] | None = None,
     ) -> bool:
         """Spawn a background daemon request if none is currently in flight."""
         with self._lock:
@@ -183,8 +187,18 @@ class AsyncCoach:
         dispatched_s = float(obs.elapsed_s)
         info = obs.info if isinstance(obs.info, dict) else {}
         brief = f"description: {info.get('description', '')}\ncontrols: {info.get('controls', '')}"
-        alert_parts = [f"reason={reason}", telemetry.format_telemetry_note()]
-        if last_error:
+        alert_parts = [f"reason={reason}"]
+        if allowed_tools:
+            alert_parts.append(f"ALLOWED_TOOLS: {', '.join(allowed_tools)}")
+        alert_parts.append(telemetry.format_telemetry_note())
+        if repair_context:
+            tb = str(repair_context.get("traceback") or "")[:500]
+            excerpt = str(repair_context.get("failed_code_excerpt") or "")[:500]
+            skeys = ", ".join(repair_context.get("state_keys") or [])
+            alert_parts.append(
+                f"REPAIR_CONTEXT:\nstate_keys=[{skeys}]\nfailed_code:\n{excerpt}\ntraceback:\n{tb}"
+            )
+        elif last_error:
             alert_parts.append(f"controller_error:\n{last_error[:600]}")
 
         user_content: list[dict[str, Any]] = [

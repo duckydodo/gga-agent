@@ -109,22 +109,34 @@ class Agent:
         params = action.params if isinstance(action.params, dict) else {}
         return f"{action.tool}:{sorted(params.items())}"
 
-    def _stuck_escape_action(self, obs: Observation) -> Action:
-        """Deterministic exploratory action to break static repeat loops."""
+    def _stuck_escape_action(self, obs: Observation, tools: list[ToolSpec]) -> Action:
+        """Deterministic exploratory action to break static repeat loops, respecting allowed tools."""
+        allowed = {t.name for t in tools if hasattr(t, "name")}
         info = obs.info if isinstance(obs.info, dict) else {}
         raw_w = int(info.get("width", 1600))
         raw_h = int(info.get("height", 1000))
-        mode = self._escape_idx % 5
+        candidates: list[Action] = []
+        if not allowed or "press_key" in allowed:
+            candidates.extend(
+                [
+                    Action(tool="press_key", params={"key": "ArrowRight", "hold_ms": 150}),
+                    Action(tool="press_key", params={"key": "Enter", "hold_ms": 100}),
+                    Action(tool="press_key", params={"key": "ArrowDown", "hold_ms": 150}),
+                    Action(tool="press_key", params={"key": "ArrowLeft", "hold_ms": 150}),
+                ]
+            )
+        if not allowed or "click" in allowed:
+            candidates.extend(
+                [
+                    Action(tool="click", params={"x": int(raw_w * 0.35), "y": int(raw_h * 0.65)}),
+                    Action(tool="click", params={"x": int(raw_w * 0.65), "y": int(raw_h * 0.35)}),
+                ]
+            )
+        if not candidates:
+            return Action(tool="skip", params={})
+        action = candidates[self._escape_idx % len(candidates)]
         self._escape_idx += 1
-        if mode == 0:
-            return Action(tool="press_key", params={"key": "ArrowRight", "hold_ms": 150})
-        if mode == 1:
-            return Action(tool="click", params={"x": int(raw_w * 0.35), "y": int(raw_h * 0.65)})
-        if mode == 2:
-            return Action(tool="press_key", params={"key": "Enter", "hold_ms": 100})
-        if mode == 3:
-            return Action(tool="press_key", params={"key": "ArrowDown", "hold_ms": 150})
-        return Action(tool="click", params={"x": int(raw_w * 0.65), "y": int(raw_h * 0.35)})
+        return action
 
     def _track_and_maybe_escape(self, action: Action, obs: Observation, tools: list[ToolSpec]) -> Action:
         if action.tool == "skip":
@@ -141,12 +153,12 @@ class Agent:
         if self._repeat_static_count >= 4:
             logger.info("Stuck-loop breaker triggered for %s (streak=%d)", sig, self._repeat_static_count)
             self._repeat_static_count = 0
-            escape = self._stuck_escape_action(obs)
+            escape = self._stuck_escape_action(obs, tools)
             self._last_action_sig = self._action_signature(escape)
             return sanitize_action(escape, obs, tools)
         return action
 
-    def _poll_and_maybe_dispatch_coach(self, obs: Observation, img) -> None:
+    def _poll_and_maybe_dispatch_coach(self, obs: Observation, tools: list[ToolSpec], img) -> None:
         res = self._coach.poll(float(obs.elapsed_s))
         if res is not None:
             if res.code:
@@ -166,6 +178,7 @@ class Agent:
             rollback_count=self._controllers.rollback_count,
         )
         if decision.allow_coach_dispatch and not self._coach.in_flight:
+            allowed_names = sorted(t.name for t in tools if hasattr(t, "name"))
             self._coach.dispatch(
                 obs=obs,
                 img_bgr=img,
@@ -174,6 +187,8 @@ class Agent:
                 min_thinking_tokens=decision.coach_thinking_budget,
                 reason=decision.reason,
                 last_error=self._controllers.last_error,
+                allowed_tools=allowed_names,
+                repair_context=self._controllers.last_repair_context,
             )
 
     def _inner_step(self, obs: Observation, tools: list[ToolSpec]) -> Action:
@@ -204,16 +219,21 @@ class Agent:
 
         probe = early_start_probe(obs, self._telemetry)
         if probe is not None:
-            self._telemetry.record_dispatch(float(obs.elapsed_s), probe)
-            return sanitize_action(probe, obs, tools)
+            probe = sanitize_action(probe, obs, tools)
+            if probe.tool != "skip":
+                self._telemetry.record_dispatch(float(obs.elapsed_s), probe)
+                return probe
 
         if should_skip_active_program(obs, self._telemetry):
             self._skips += 1
             return Action(tool="skip", params={})
 
         if self.enable_coach:
-            self._poll_and_maybe_dispatch_coach(obs, img)
+            self._poll_and_maybe_dispatch_coach(obs, tools, img)
+            rb_before = self._controllers.rollback_count
             ctrl_action = self._controllers.step(obs, tools, img, self._cropper, self._telemetry)
+            if self._controllers.rollback_count > rb_before:
+                self._poll_and_maybe_dispatch_coach(obs, tools, img)
             if ctrl_action is not None:
                 ctrl_action = self._track_and_maybe_escape(ctrl_action, obs, tools)
                 self._telemetry.record_dispatch(float(obs.elapsed_s), ctrl_action)
