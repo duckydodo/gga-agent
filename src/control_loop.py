@@ -77,3 +77,43 @@ def clear_dangling_holds(obs: Observation) -> Action | None:
         return None
 
     return Action(tool="sequence", params={"steps": [{"keys": [], "buttons": [], "duration_ms": 0}]})
+
+
+def game_over_retry_probe(
+    obs: Observation,
+    telemetry: FrameTelemetry,
+    saw_big_jump: bool,
+    allowed_tools: set[str] | None = None,
+    min_elapsed_s: float = 15.0,
+    min_static_ticks: int = 2,
+) -> Action | None:
+    """Detect Game Over / Try Again overlay (sharp scene jump MAD>=0.18 followed by >=2 static ticks)
+    and return a deterministic retry action filtered through `allowed_tools`.
+    """
+    if not saw_big_jump:
+        return None
+    try:
+        elapsed = float(obs.elapsed_s)
+    except (TypeError, ValueError):
+        return None
+    if elapsed <= float(min_elapsed_s):
+        return None
+    if telemetry.consecutive_static_ticks < int(min_static_ticks):
+        return None
+
+    info = obs.info if isinstance(obs.info, dict) else {}
+    w = int(info.get("width", 1600))
+    h = int(info.get("height", 1000))
+    cx = max(0, min(w - 1, w // 2))
+    cy = max(0, min(h - 1, h // 2))
+
+    candidates: list[Action] = []
+    if not allowed_tools or "click" in allowed_tools:
+        candidates.append(Action(tool="click", params={"x": cx, "y": cy}))
+    if not allowed_tools or "press_key" in allowed_tools:
+        candidates.append(Action(tool="press_key", params={"key": "Space", "hold_ms": 100}))
+        candidates.append(Action(tool="press_key", params={"key": "Enter", "hold_ms": 100}))
+    if not candidates:
+        return None
+    idx = (telemetry.consecutive_static_ticks - int(min_static_ticks)) % len(candidates)
+    return candidates[idx]

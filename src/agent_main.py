@@ -18,6 +18,7 @@ from src.coach_tier2 import AsyncCoach  # noqa: E402
 from src.control_loop import (  # noqa: E402
     clear_dangling_holds,
     early_start_probe,
+    game_over_retry_probe,
     should_skip_active_program,
 )
 from src.controller_sandbox import ControllerManager, SandboxViolation  # noqa: E402
@@ -57,6 +58,8 @@ class Agent:
         self._last_action_sig: str | None = None
         self._repeat_static_count: int = 0
         self._escape_idx: int = 0
+        self._prev_img_bgr = None
+        self._saw_big_jump: bool = False
 
     def _actor_p95_ms(self) -> float:
         if not self._actor_ms:
@@ -97,6 +100,8 @@ class Agent:
         self._last_action_sig = None
         self._repeat_static_count = 0
         self._escape_idx = 0
+        self._prev_img_bgr = None
+        self._saw_big_jump = False
         self._playbook = None
         self._cropper.reset()
         self._telemetry.reset()
@@ -197,6 +202,7 @@ class Agent:
         self._prev_elapsed_s = float(obs.elapsed_s)
         self._ticks += 1
 
+        prev_img = self._prev_img_bgr
         img = self._telemetry.update(obs)
         if img is not None:
             if self._cropper.crop_box is None:
@@ -207,6 +213,12 @@ class Agent:
                     force=(self._ticks <= 20 and self._ticks % 5 == 0),
                     mad=self._telemetry.last_mad,
                 )
+            self._prev_img_bgr = img
+
+        if self._telemetry.last_mad >= 0.18:
+            self._saw_big_jump = True
+        elif not self._telemetry.is_static:
+            self._saw_big_jump = False
 
         # Close out the previous Actor turn's action-outcome ring buffer with observed frame MAD
         if self._ticks > 1:
@@ -216,6 +228,14 @@ class Agent:
         if rel is not None:
             self._telemetry.record_dispatch(float(obs.elapsed_s), rel)
             return sanitize_action(rel, obs, tools)
+
+        allowed_set = {t.name for t in tools if hasattr(t, "name")}
+        retry = game_over_retry_probe(obs, self._telemetry, self._saw_big_jump, allowed_tools=allowed_set)
+        if retry is not None:
+            retry = sanitize_action(retry, obs, tools)
+            if retry.tool != "skip":
+                self._telemetry.record_dispatch(float(obs.elapsed_s), retry)
+                return retry
 
         probe = early_start_probe(obs, self._telemetry)
         if probe is not None:
@@ -242,7 +262,7 @@ class Agent:
         self._actor_in_flight = True
         t0 = time.perf_counter()
         try:
-            action = self._actor.act(obs, tools, img, self._cropper, self._telemetry)
+            action = self._actor.act(obs, tools, img, self._cropper, self._telemetry, prev_img_bgr=prev_img)
         finally:
             self._actor_in_flight = False
             self._actor_ms.append((time.perf_counter() - t0) * 1000.0)

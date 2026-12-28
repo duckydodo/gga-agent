@@ -471,3 +471,32 @@ class MotionExtractor:
 
         flow = (nxt[good] - pts[good]).reshape(-1, 2)
         return (float(np.mean(flow[:, 0])), float(np.mean(flow[:, 1])), int(flow.shape[0]))
+
+
+def build_motion_overlay_or_strip(
+    prev_bgr: np.ndarray | None,
+    curr_bgr: np.ndarray,
+    max_dim: int = 960,
+    divider_px: int = 2,
+) -> np.ndarray:
+    """Build a compact 2-panel horizontal strip [prev_half | curr_half] with a 2px divider.
+
+    Total width is capped at `max_dim` so VLM image token count stays bounded while giving
+    the Actor explicit temporal velocity/direction cues.
+    """
+    if prev_bgr is None or prev_bgr.shape[:2] != curr_bgr.shape[:2]:
+        return curr_bgr
+    h, w = curr_bgr.shape[:2]
+    if h < 4 or w < 4:
+        return curr_bgr
+
+    # Each half gets up to (max_dim - divider_px) // 2 width
+    half_max_w = max(2, (int(max_dim) - int(divider_px)) // 2)
+    scale = min(1.0, half_max_w / float(w))
+    nw = max(1, int(round(w * scale)))
+    nh = max(1, int(round(h * scale)))
+
+    prev_s = cv2.resize(prev_bgr, (nw, nh), interpolation=cv2.INTER_AREA) if scale < 1.0 else prev_bgr
+    curr_s = cv2.resize(curr_bgr, (nw, nh), interpolation=cv2.INTER_AREA) if scale < 1.0 else curr_bgr
+    divider = np.full((nh, int(divider_px), 3), (0, 220, 255), dtype=np.uint8)
+    return np.concatenate([prev_s, divider, curr_s], axis=1)

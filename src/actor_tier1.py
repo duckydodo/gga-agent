@@ -16,7 +16,7 @@ import numpy as np
 
 from gga.protocol import Action, Observation, ToolSpec
 
-from src.perception import CanvasCropper, FrameTelemetry
+from src.perception import CanvasCropper, FrameTelemetry, build_motion_overlay_or_strip
 from src.protocol_guard import sanitize_action
 
 logger = logging.getLogger(__name__)
@@ -169,8 +169,20 @@ class FastActor:
         self.last_prefix = prefix
         return prefix
 
-    def _encode_view_b64(self, img_bgr: np.ndarray, cropper: CanvasCropper) -> str:
-        view = cropper.prepare_view(img_bgr, max_dim=640)
+    def _encode_view_b64(
+        self,
+        img_bgr: np.ndarray,
+        cropper: CanvasCropper,
+        prev_img_bgr: np.ndarray | None = None,
+        mad: float = 0.0,
+    ) -> str:
+        use_strip = os.environ.get("GGA_TEMPORAL_STRIP", "1") == "1"
+        if use_strip and prev_img_bgr is not None and mad >= 0.004:
+            curr_v = cropper.prepare_view(img_bgr, max_dim=640)
+            prev_v = cropper.prepare_view(prev_img_bgr, max_dim=640)
+            view = build_motion_overlay_or_strip(prev_v, curr_v, max_dim=960)
+        else:
+            view = cropper.prepare_view(img_bgr, max_dim=640)
         ok, buf = cv2.imencode(".jpg", view, [int(cv2.IMWRITE_JPEG_QUALITY), self.jpeg_quality])
         if not ok:
             return ""
@@ -183,6 +195,7 @@ class FastActor:
         img_bgr: np.ndarray | None,
         cropper: CanvasCropper,
         telemetry: FrameTelemetry,
+        prev_img_bgr: np.ndarray | None = None,
     ) -> dict[str, Any]:
         """Construct OpenAI-compatible streaming payload with strict prefix caching."""
         prefix = self._ensure_prefix(obs, tools)
@@ -203,7 +216,7 @@ class FastActor:
 
         user_content: list[dict[str, Any]] = [{"type": "text", "text": tail_text}]
         if img_bgr is not None:
-            b64 = self._encode_view_b64(img_bgr, cropper)
+            b64 = self._encode_view_b64(img_bgr, cropper, prev_img_bgr=prev_img_bgr, mad=telemetry.last_mad)
             if b64:
                 user_content.append(
                     {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}}
@@ -290,10 +303,11 @@ class FastActor:
         img_bgr: np.ndarray | None,
         cropper: CanvasCropper,
         telemetry: FrameTelemetry,
+        prev_img_bgr: np.ndarray | None = None,
     ) -> Action:
         """Query the local SGLang server, remap [0, 999] coords, and sanitize."""
         self.calls += 1
-        payload = self.build_payload(obs, tools, img_bgr, cropper, telemetry)
+        payload = self.build_payload(obs, tools, img_bgr, cropper, telemetry, prev_img_bgr=prev_img_bgr)
         try:
             raw_obj = self._stream_first_json(payload)
         except (urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError, ValueError) as exc:
