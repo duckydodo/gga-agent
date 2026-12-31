@@ -157,6 +157,26 @@ class FastActor:
         if self._outcomes and self._outcomes[-1][2] is None:
             self._outcomes[-1][2] = float(mad_delta)
 
+    def _viewport_from_obs_or_tools(self, obs: Observation, tools: list[ToolSpec]) -> tuple[int, int]:
+        info = obs.info if isinstance(obs.info, dict) else {}
+        w = info.get("width")
+        h = info.get("height")
+        if w is not None and h is not None:
+            try:
+                return (int(w), int(h))
+            except (TypeError, ValueError):
+                pass
+        for t in tools:
+            props = t.parameters.get("properties", {}) if isinstance(t.parameters, dict) else {}
+            xp = props.get("x")
+            yp = props.get("y")
+            if isinstance(xp, dict) and isinstance(yp, dict) and "maximum" in xp and "maximum" in yp:
+                try:
+                    return (int(xp["maximum"]) + 1, int(yp["maximum"]) + 1)
+                except (TypeError, ValueError):
+                    pass
+        return (1600, 1000)
+
     def _ensure_prefix(self, obs: Observation, tools: list[ToolSpec]) -> str:
         if self._schema_text is None:
             self._schema_text = build_static_tool_schema(tools)
@@ -164,7 +184,10 @@ class FastActor:
             info = obs.info if isinstance(obs.info, dict) else {}
             desc = str(info.get("description", "")).strip()
             ctrls = str(info.get("controls", "")).strip()
-            self._brief_text = f"GAME_BRIEF:\ndescription: {desc}\ncontrols: {ctrls}"
+            vw, vh = self._viewport_from_obs_or_tools(obs, tools)
+            self._brief_text = (
+                f"GAME_BRIEF:\nviewport: {vw}x{vh}\ndescription: {desc}\ncontrols: {ctrls}"
+            )
         prefix = f"{STATIC_SYSTEM_PROMPT}\n\n{self._schema_text}\n\n{self._brief_text}"
         self.last_prefix = prefix
         return prefix
@@ -203,6 +226,10 @@ class FastActor:
         tail_lines = []
         if allowed_names:
             tail_lines.append(f"ALLOWED_TOOLS: {allowed_names}")
+        last_act = getattr(obs, "last_action", None)
+        if isinstance(last_act, dict) and last_act.get("ok") is False:
+            err_msg = str(last_act.get("error") or "refused").strip()[:200]
+            tail_lines.append(f"LAST_REFUSAL: {err_msg} (fix key/coords/params)")
         if self._recent:
             tail_lines.append("RECENT_ACTIONS:\n" + "\n".join(self._recent))
         if self._outcomes:

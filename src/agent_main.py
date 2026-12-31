@@ -24,6 +24,7 @@ from src.control_loop import (  # noqa: E402
 from src.controller_sandbox import ControllerManager, SandboxViolation  # noqa: E402
 from src.perception import CanvasCropper, FrameTelemetry  # noqa: E402
 from src.protocol_guard import WatchdogRunner, detect_new_game, sanitize_action  # noqa: E402
+from src.telemetry import GameTelemetry, debug_enabled  # noqa: E402
 
 logger = logging.getLogger(__name__)
 
@@ -36,14 +37,23 @@ class Agent:
         actor: FastActor | None = None,
         coach: AsyncCoach | None = None,
         enable_coach: bool | None = None,
+        enable_unstick: bool | None = None,
+        enable_gameover_retry: bool | None = None,
         watchdog_s: float = 65.0,
     ) -> None:
         if enable_coach is None:
             enable_coach = os.environ.get("GGA_ENABLE_COACH", "0") == "1"
+        if enable_unstick is None:
+            enable_unstick = os.environ.get("GGA_ENABLE_UNSTICK", "0") == "1"
+        if enable_gameover_retry is None:
+            enable_gameover_retry = os.environ.get("GGA_ENABLE_GAMEOVER_RETRY", "0") == "1"
         self.enable_coach: bool = bool(enable_coach)
+        self.enable_unstick: bool = bool(enable_unstick)
+        self.enable_gameover_retry: bool = bool(enable_gameover_retry)
         self._watchdog = WatchdogRunner(timeout_s=watchdog_s)
         self._cropper = CanvasCropper()
         self._telemetry = FrameTelemetry()
+        self._game_telem = GameTelemetry()
         self._actor = actor if actor is not None else FastActor()
         self._coach = coach if coach is not None else AsyncCoach()
         self._controllers = ControllerManager()
@@ -61,6 +71,11 @@ class Agent:
         self._prev_img_bgr = None
         self._saw_big_jump: bool = False
 
+    def flush_telemetry(self) -> str | None:
+        """Emit the current game's single-line `[GGA_TELEM] {...}` summary."""
+        self._game_telem.parse_fallbacks = self._actor.fallbacks
+        return self._game_telem.emit(force=True)
+
     def _actor_p95_ms(self) -> float:
         if not self._actor_ms:
             return 0.0
@@ -70,29 +85,35 @@ class Agent:
     def _log_game_summary(self) -> None:
         if self._game_idx == 0:
             return
-        if self._actor_ms:
-            s = sorted(self._actor_ms)
-            p50 = s[len(s) // 2]
-            p95 = s[min(len(s) - 1, int(0.95 * len(s)))]
-        else:
-            p50 = p95 = 0.0
-        logger.info(
-            "game #%d summary: ticks=%d vlm_calls=%d skips=%d fallbacks=%d "
-            "coach_dispatches=%d rollbacks=%d actor_p50_ms=%.1f actor_p95_ms=%.1f",
-            self._game_idx,
-            self._ticks,
-            self._actor.calls,
-            self._skips,
-            self._actor.fallbacks,
-            self._coach.dispatches,
-            self._controllers.rollback_count,
-            p50,
-            p95,
-        )
+        self._game_telem.parse_fallbacks = self._actor.fallbacks
+        self._game_telem.emit()
+        if debug_enabled():
+            if self._actor_ms:
+                s = sorted(self._actor_ms)
+                p50 = s[len(s) // 2]
+                p95 = s[min(len(s) - 1, int(0.95 * len(s)))]
+            else:
+                p50 = p95 = 0.0
+            logger.info(
+                "game #%d summary: ticks=%d vlm_calls=%d skips=%d fallbacks=%d "
+                "coach_dispatches=%d rollbacks=%d actor_p50_ms=%.1f actor_p95_ms=%.1f",
+                self._game_idx,
+                self._ticks,
+                self._actor.calls,
+                self._skips,
+                self._actor.fallbacks,
+                self._coach.dispatches,
+                self._controllers.rollback_count,
+                p50,
+                p95,
+            )
 
-    def _reset_game(self) -> None:
+    def _reset_game(self, obs: Observation) -> None:
         self._log_game_summary()
         self._game_idx += 1
+        info = obs.info if isinstance(obs.info, dict) else {}
+        game_id = str(info.get("game_id", "hidden"))
+        self._game_telem.start_game(self._game_idx, game_id)
         self._ticks = 0
         self._skips = 0
         self._actor_ms.clear()
@@ -144,7 +165,7 @@ class Agent:
         return action
 
     def _track_and_maybe_escape(self, action: Action, obs: Observation, tools: list[ToolSpec]) -> Action:
-        if action.tool == "skip":
+        if not self.enable_unstick or action.tool == "skip":
             return action
         sig = self._action_signature(action)
         if sig == self._last_action_sig and self._telemetry.is_static:
@@ -156,7 +177,8 @@ class Agent:
             self._repeat_static_count = 0
 
         if self._repeat_static_count >= 4:
-            logger.info("Stuck-loop breaker triggered for %s (streak=%d)", sig, self._repeat_static_count)
+            if debug_enabled():
+                logger.info("Stuck-loop breaker triggered for %s (streak=%d)", sig, self._repeat_static_count)
             self._repeat_static_count = 0
             escape = self._stuck_escape_action(obs, tools)
             self._last_action_sig = self._action_signature(escape)
@@ -169,8 +191,10 @@ class Agent:
             if res.code:
                 try:
                     self._controllers.install(res.code, name=f"coach_{self._coach.dispatches}")
+                    self._game_telem.coach_installs += 1
                 except SandboxViolation as exc:
-                    logger.warning("Rejected Coach controller: %s", exc)
+                    if debug_enabled():
+                        logger.warning("Rejected Coach controller: %s", exc)
             elif res.playbook:
                 self._playbook = res.playbook
 
@@ -198,9 +222,10 @@ class Agent:
 
     def _inner_step(self, obs: Observation, tools: list[ToolSpec]) -> Action:
         if detect_new_game(obs, self._prev_elapsed_s):
-            self._reset_game()
+            self._reset_game(obs)
         self._prev_elapsed_s = float(obs.elapsed_s)
         self._ticks += 1
+        self._game_telem.record_observation(float(obs.elapsed_s), getattr(obs, "last_action", None))
 
         prev_img = self._prev_img_bgr
         img = self._telemetry.update(obs)
@@ -229,13 +254,14 @@ class Agent:
             self._telemetry.record_dispatch(float(obs.elapsed_s), rel)
             return sanitize_action(rel, obs, tools)
 
-        allowed_set = {t.name for t in tools if hasattr(t, "name")}
-        retry = game_over_retry_probe(obs, self._telemetry, self._saw_big_jump, allowed_tools=allowed_set)
-        if retry is not None:
-            retry = sanitize_action(retry, obs, tools)
-            if retry.tool != "skip":
-                self._telemetry.record_dispatch(float(obs.elapsed_s), retry)
-                return retry
+        if self.enable_gameover_retry:
+            allowed_set = {t.name for t in tools if hasattr(t, "name")}
+            retry = game_over_retry_probe(obs, self._telemetry, self._saw_big_jump, allowed_tools=allowed_set)
+            if retry is not None:
+                retry = sanitize_action(retry, obs, tools)
+                if retry.tool != "skip":
+                    self._telemetry.record_dispatch(float(obs.elapsed_s), retry)
+                    return retry
 
         probe = early_start_probe(obs, self._telemetry)
         if probe is not None:
@@ -253,8 +279,10 @@ class Agent:
             rb_before = self._controllers.rollback_count
             ctrl_action = self._controllers.step(obs, tools, img, self._cropper, self._telemetry)
             if self._controllers.rollback_count > rb_before:
+                self._game_telem.coach_crashes += 1
                 self._poll_and_maybe_dispatch_coach(obs, tools, img)
             if ctrl_action is not None:
+                self._game_telem.coach_steps += 1
                 ctrl_action = self._track_and_maybe_escape(ctrl_action, obs, tools)
                 self._telemetry.record_dispatch(float(obs.elapsed_s), ctrl_action)
                 return sanitize_action(ctrl_action, obs, tools)
@@ -265,10 +293,14 @@ class Agent:
             action = self._actor.act(obs, tools, img, self._cropper, self._telemetry, prev_img_bgr=prev_img)
         finally:
             self._actor_in_flight = False
-            self._actor_ms.append((time.perf_counter() - t0) * 1000.0)
+            dt_ms = (time.perf_counter() - t0) * 1000.0
+            self._actor_ms.append(dt_ms)
+            self._game_telem.record_llm_ms(dt_ms)
         action = self._track_and_maybe_escape(action, obs, tools)
         self._telemetry.record_dispatch(float(obs.elapsed_s), action)
         return sanitize_action(action, obs, tools)
 
     def step(self, obs: Observation, tools: list[ToolSpec]) -> Action:
-        return self._watchdog.run(self._inner_step, obs, tools)
+        action = self._watchdog.run(self._inner_step, obs, tools)
+        self._game_telem.record_action(action.tool, action.meta)
+        return action
