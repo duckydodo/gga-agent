@@ -72,9 +72,12 @@ class Agent:
         self._saw_big_jump: bool = False
 
     def flush_telemetry(self) -> str | None:
-        """Emit the current game's single-line `[GGA_TELEM] {...}` summary."""
-        self._game_telem.parse_fallbacks = self._actor.fallbacks
-        return self._game_telem.emit(force=True)
+        """Emit the current game's single-line `[GGA_TELEM] {...}` summary. Never raises."""
+        try:
+            self._game_telem.parse_fallbacks = self._actor.fallbacks
+            return self._game_telem.emit(force=True)
+        except Exception:  # noqa: BLE001
+            return None
 
     def _actor_p95_ms(self) -> float:
         if not self._actor_ms:
@@ -85,8 +88,11 @@ class Agent:
     def _log_game_summary(self) -> None:
         if self._game_idx == 0:
             return
-        self._game_telem.parse_fallbacks = self._actor.fallbacks
-        self._game_telem.emit()
+        try:
+            self._game_telem.parse_fallbacks = self._actor.fallbacks
+            self._game_telem.emit()
+        except Exception:  # noqa: BLE001
+            pass
         if debug_enabled():
             if self._actor_ms:
                 s = sorted(self._actor_ms)
@@ -112,7 +118,7 @@ class Agent:
         self._log_game_summary()
         self._game_idx += 1
         info = obs.info if isinstance(obs.info, dict) else {}
-        game_id = str(info.get("game_id", "hidden"))
+        game_id = str(info.get("game_id") or "hidden")
         self._game_telem.start_game(self._game_idx, game_id)
         self._ticks = 0
         self._skips = 0
@@ -221,11 +227,22 @@ class Agent:
             )
 
     def _inner_step(self, obs: Observation, tools: list[ToolSpec]) -> Action:
-        if detect_new_game(obs, self._prev_elapsed_s):
+        info = obs.info if isinstance(obs.info, dict) else {}
+        cur_gid = str(info.get("game_id") or "hidden")
+        gid_changed = (
+            self._game_idx > 0
+            and cur_gid != "hidden"
+            and self._game_telem.game_id != "hidden"
+            and cur_gid != self._game_telem.game_id
+        )
+        if gid_changed or detect_new_game(obs, self._prev_elapsed_s):
             self._reset_game(obs)
-        self._prev_elapsed_s = float(obs.elapsed_s)
+        try:
+            self._prev_elapsed_s = float(obs.elapsed_s)
+        except (TypeError, ValueError):
+            self._prev_elapsed_s = 0.0
         self._ticks += 1
-        self._game_telem.record_observation(float(obs.elapsed_s), getattr(obs, "last_action", None))
+        self._game_telem.record_observation(self._prev_elapsed_s, getattr(obs, "last_action", None))
 
         prev_img = self._prev_img_bgr
         img = self._telemetry.update(obs)
@@ -302,5 +319,8 @@ class Agent:
 
     def step(self, obs: Observation, tools: list[ToolSpec]) -> Action:
         action = self._watchdog.run(self._inner_step, obs, tools)
-        self._game_telem.record_action(action.tool, action.meta)
+        try:
+            self._game_telem.record_action(action.tool, action.meta)
+        except Exception:  # noqa: BLE001
+            pass
         return action

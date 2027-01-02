@@ -120,3 +120,41 @@ def test_gga_telem_single_line_json_on_flush_and_new_game(capsys) -> None:
     assert g2["game_idx"] == 2
     assert g2["game_id"] == "g_two"
     assert g2["steps"] == 1
+
+
+def test_three_games_edge_case_last_action_and_telem_never_raises(capsys) -> None:
+    import math
+    from types import SimpleNamespace
+
+    actor = FastActor(url="http://127.0.0.1:1/v1/chat/completions", timeout_s=0.05)
+    agent = Agent(actor=actor)
+    tools = gga_tools(640, 480)
+
+    # Game 1: None last_action + dict with ok=False, error=None
+    agent.step(Observation(image=b"", elapsed_s=1.0, info={"width": 640, "height": 480, "game_id": "g1"}, last_action=None), tools)
+    agent.step(Observation(image=b"", elapsed_s=1.2, info={"width": 640, "height": 480, "game_id": "g1"}, last_action={"ok": False, "error": None}), tools)
+
+    # Game 2: game_id change without elapsed_s reset + SimpleNamespace(ok=False, error="ns_err")
+    agent.step(Observation(image=b"", elapsed_s=1.4, info={"width": 640, "height": 480, "game_id": "g2"}, last_action=SimpleNamespace(ok=False, error="ns_err")), tools)
+
+    # Game 3: elapsed_s reset + missing game_id + NaN elapsed_s
+    agent.step(Observation(image=b"", elapsed_s=0.0, info={"width": 640, "height": 480}, last_action={}), tools)
+    agent.step(Observation(image=b"", elapsed_s=math.nan, info={"width": 640, "height": 480}, last_action={"ok": False, "error": "nan_turn"}), tools)
+    agent.flush_telemetry()
+
+    lines = [ln for ln in capsys.readouterr().err.splitlines() if ln.startswith("[GGA_TELEM] ")]
+    assert len(lines) == 3
+    parsed = [json.loads(ln[len("[GGA_TELEM] ") :]) for ln in lines]
+    assert parsed[0]["game_id"] == "g1" and parsed[0]["refused_count"] == 1
+    assert parsed[0]["top_errors"] == [["refused", 1]]
+    assert parsed[1]["game_id"] == "g2" and parsed[1]["refused_count"] == 1
+    assert parsed[1]["top_errors"] == [["ns_err", 1]]
+    assert parsed[2]["game_id"] == "hidden" and parsed[2]["steps"] == 2
+
+    # Sabotage record_action -> Agent.step() must NEVER raise
+    def boom(*_args, **_kwargs):
+        raise RuntimeError("telem_boom")
+
+    agent._game_telem.record_action = boom  # type: ignore[method-assign]
+    act = agent.step(Observation(image=b"", elapsed_s=2.0, info={"width": 640, "height": 480}), tools)
+    assert act is not None
